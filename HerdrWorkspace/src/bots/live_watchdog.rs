@@ -46,7 +46,10 @@ use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
-    sync::{Mutex, TryLockError},
+    sync::{
+        Arc, Mutex, TryLockError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
@@ -60,6 +63,13 @@ pub(crate) const KIND_SERVER_STALL: &str = "server_stall";
 pub(crate) const KIND_BROWSER_BOX_HANG: &str = "browser_box_hang";
 
 const SWEEP_EVERY: Duration = Duration::from_secs(30);
+const RUNTIME_HEARTBEAT_EVERY: Duration = Duration::from_secs(2);
+const RUNTIME_PROBE_EVERY: Duration = Duration::from_secs(5);
+const RUNTIME_STALL_MIN_PROBES: u32 = 2;
+const RUNTIME_STALL_WARN_MS: u64 = 10_000;
+const RUNTIME_STALL_LOG_COOLDOWN_MS: u64 = 15_000;
+const RUNTIME_DEADLOCK_MIN_PROBES: u32 = 12;
+const RUNTIME_DEADLOCK_EXIT_MS: u64 = 60_000;
 const DEFAULT_WAL_BLOAT_BYTES: u64 = 80 * 1024 * 1024;
 const DEFAULT_SPOOL_BACKLOG_MS: i64 = 60_000;
 const DEFAULT_STUCK_USER_TURN_MS: i64 = 90_000;
@@ -636,6 +646,25 @@ impl Watchdog {
         );
     }
 
+    pub(crate) fn record_runtime_stall(&self, lag_ms: u64) {
+        self.record_runtime_stall_at(lag_ms, now());
+    }
+
+    pub(crate) fn record_runtime_stall_at(&self, lag_ms: u64, now_ms: i64) {
+        self.record_runtime_finding(
+            Finding {
+                kind: KIND_SERVER_STALL,
+                key: "runtime:tokio_watchdog".to_owned(),
+                severity: Severity::Critical,
+                subject: "runtime:tokio_watchdog".to_owned(),
+                detail: format!(
+                    "Tokio runtime heartbeat stalled for {lag_ms}ms (detected by OS-thread liveness watchdog)"
+                ),
+            },
+            now_ms,
+        );
+    }
+
     pub(crate) fn record_browser_box_hang(&self, bot: &str, op: &str, elapsed_ms: u64) {
         self.record_browser_box_hang_at(bot, op, elapsed_ms, now());
     }
@@ -1071,14 +1100,173 @@ pub(crate) async fn track_api_latency(
     response
 }
 
-/// Spawns the periodic read-only watchdog sweep task (every 30s, off the SQLite write lock).
+#[derive(Clone, Copy, Debug)]
+struct RuntimeLivenessConfig {
+    stall_min_probes: u32,
+    stall_warn_ms: u64,
+    log_cooldown_ms: u64,
+    deadlock_min_probes: u32,
+    deadlock_exit_ms: u64,
+}
+
+impl Default for RuntimeLivenessConfig {
+    fn default() -> Self {
+        Self {
+            stall_min_probes: RUNTIME_STALL_MIN_PROBES,
+            stall_warn_ms: RUNTIME_STALL_WARN_MS,
+            log_cooldown_ms: RUNTIME_STALL_LOG_COOLDOWN_MS,
+            deadlock_min_probes: RUNTIME_DEADLOCK_MIN_PROBES,
+            deadlock_exit_ms: RUNTIME_DEADLOCK_EXIT_MS,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RuntimeLivenessState {
+    last_seq: u64,
+    stalled_since: Option<Instant>,
+    consecutive_stalled_probes: u32,
+    last_logged: Option<Instant>,
+}
+
+impl RuntimeLivenessState {
+    fn new(initial_seq: u64) -> Self {
+        Self {
+            last_seq: initial_seq,
+            stalled_since: None,
+            consecutive_stalled_probes: 0,
+            last_logged: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LivenessAction {
+    Healthy,
+    Pending,
+    Stalled { lag_ms: u64, should_log: bool },
+    FatalDeadlock { lag_ms: u64 },
+}
+
+/// Evaluates Tokio runtime progress from a dedicated OS thread using a monotonic heartbeat
+/// sequence and consecutive missed-probe counts (immune to wall-clock jumps and macOS sleep/wake).
+fn evaluate_runtime_liveness(
+    seq: u64,
+    now_mono: Instant,
+    state: &mut RuntimeLivenessState,
+    config: RuntimeLivenessConfig,
+) -> LivenessAction {
+    if seq != state.last_seq {
+        state.last_seq = seq;
+        state.stalled_since = None;
+        state.consecutive_stalled_probes = 0;
+        state.last_logged = None;
+        return LivenessAction::Healthy;
+    }
+    state.consecutive_stalled_probes = state.consecutive_stalled_probes.saturating_add(1);
+    let stalled_since = *state.stalled_since.get_or_insert(now_mono);
+    let lag_ms = now_mono
+        .saturating_duration_since(stalled_since)
+        .as_millis() as u64;
+    if state.consecutive_stalled_probes >= config.deadlock_min_probes
+        && lag_ms >= config.deadlock_exit_ms
+    {
+        return LivenessAction::FatalDeadlock { lag_ms };
+    }
+    if state.consecutive_stalled_probes >= config.stall_min_probes
+        && lag_ms >= config.stall_warn_ms
+    {
+        let should_log = state.last_logged.is_none_or(|prev| {
+            now_mono.saturating_duration_since(prev).as_millis() as u64 >= config.log_cooldown_ms
+        });
+        if should_log {
+            state.last_logged = Some(now_mono);
+        }
+        return LivenessAction::Stalled { lag_ms, should_log };
+    }
+    LivenessAction::Pending
+}
+
+fn spawn_runtime_liveness_watchdog(history: &History) {
+    let heartbeat_seq = Arc::new(AtomicU64::new(1));
+    let weak_task = history.downgrade();
+    let seq_task = Arc::clone(&heartbeat_seq);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(RUNTIME_HEARTBEAT_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            if weak_task.upgrade().is_none() {
+                break;
+            }
+            seq_task.fetch_add(1, Ordering::Release);
+        }
+    });
+
+    let weak_thread = history.downgrade();
+    let seq_thread = Arc::clone(&heartbeat_seq);
+    #[cfg(not(test))]
+    let supervised = crate::service::supervised().is_some();
+    let _ = std::thread::Builder::new()
+        .name("runtime-watchdog".into())
+        .spawn(move || {
+            let config = RuntimeLivenessConfig::default();
+            let mut state = RuntimeLivenessState::new(seq_thread.load(Ordering::Acquire));
+            loop {
+                std::thread::sleep(RUNTIME_PROBE_EVERY);
+                let Some(history) = weak_thread.upgrade() else {
+                    break;
+                };
+                let seq = seq_thread.load(Ordering::Acquire);
+                match evaluate_runtime_liveness(seq, Instant::now(), &mut state, config) {
+                    LivenessAction::Healthy | LivenessAction::Pending => {}
+                    LivenessAction::Stalled { lag_ms, should_log } => {
+                        history
+                            .bots_cache()
+                            .live_watchdog()
+                            .record_runtime_stall(lag_ms);
+                        if should_log {
+                            eprintln!(
+                                "SwarmHub runtime watchdog: Tokio runtime stalled for {lag_ms} ms ({} consecutive probes without heartbeat)",
+                                state.consecutive_stalled_probes
+                            );
+                        }
+                    }
+                    LivenessAction::FatalDeadlock { lag_ms } => {
+                        history
+                            .bots_cache()
+                            .live_watchdog()
+                            .record_runtime_stall(lag_ms);
+                        eprintln!(
+                            "SwarmHub runtime watchdog: fatal Tokio runtime deadlock ({lag_ms} ms, {} consecutive probes without heartbeat)",
+                            state.consecutive_stalled_probes
+                        );
+                        #[cfg(not(test))]
+                        if supervised {
+                            eprintln!(
+                                "SwarmHub runtime watchdog: exiting so launchd KeepAlive can restart the wedged server"
+                            );
+                            std::process::exit(1);
+                        }
+                    }
+                }
+            }
+        });
+}
+
+/// Spawns the periodic read-only watchdog sweep task (every 30s, off the SQLite write lock)
+/// and a dedicated OS-thread Tokio liveness probe that stays active even if every Tokio worker stalls.
 pub(crate) fn start_serving(history: History) {
+    spawn_runtime_liveness_watchdog(&history);
+    let weak = history.downgrade();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(SWEEP_EVERY);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            let h = history.clone();
+            let Some(h) = weak.upgrade() else {
+                break;
+            };
             match tokio::task::spawn_blocking(move || h.bots_cache().live_watchdog().sweep(&h))
                 .await
             {
@@ -2203,5 +2391,104 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[test]
+    fn runtime_liveness_watchdog_detects_stall_recovers_and_avoids_sleep_wake_false_positive() {
+        let config = RuntimeLivenessConfig::default();
+        let base = Instant::now();
+        let mut state = RuntimeLivenessState::new(1);
+
+        // Normal heartbeat progression stays healthy.
+        assert_eq!(
+            evaluate_runtime_liveness(2, base + Duration::from_secs(5), &mut state, config),
+            LivenessAction::Healthy
+        );
+
+        // Single missed probe after a huge sleep/wake jump (e.g. 2 hours) must stay Pending, never fatal.
+        assert_eq!(
+            evaluate_runtime_liveness(
+                2,
+                base + Duration::from_secs(7_205),
+                &mut state,
+                config
+            ),
+            LivenessAction::Pending
+        );
+        // Next probe sees heartbeat resume -> resets back to Healthy cleanly.
+        assert_eq!(
+            evaluate_runtime_liveness(
+                3,
+                base + Duration::from_secs(7_210),
+                &mut state,
+                config
+            ),
+            LivenessAction::Healthy
+        );
+
+        // Genuine sustained stall across consecutive 5s probes:
+        let stall_start = base + Duration::from_secs(7_215);
+        assert_eq!(
+            evaluate_runtime_liveness(3, stall_start, &mut state, config),
+            LivenessAction::Pending
+        );
+        assert_eq!(
+            evaluate_runtime_liveness(3, stall_start + Duration::from_secs(5), &mut state, config),
+            LivenessAction::Pending
+        );
+        // At +10s (3rd consecutive missed probe): logs first warning.
+        assert_eq!(
+            evaluate_runtime_liveness(
+                3,
+                stall_start + Duration::from_secs(10),
+                &mut state,
+                config
+            ),
+            LivenessAction::Stalled {
+                lag_ms: 10_000,
+                should_log: true,
+            }
+        );
+        // Within log cooldown (+15s): still stalled, suppresses duplicate log.
+        assert_eq!(
+            evaluate_runtime_liveness(
+                3,
+                stall_start + Duration::from_secs(15),
+                &mut state,
+                config
+            ),
+            LivenessAction::Stalled {
+                lag_ms: 15_000,
+                should_log: false,
+            }
+        );
+        // Advance through probes 5..=11 (+20s..+55s): still Stalled, not yet FatalDeadlock.
+        for probe in 5..=11u64 {
+            let act = evaluate_runtime_liveness(
+                3,
+                stall_start + Duration::from_secs((probe - 1) * 5),
+                &mut state,
+                config,
+            );
+            assert!(matches!(act, LivenessAction::Stalled { .. }), "probe {probe}: {act:?}");
+        }
+        // Probe 12 (+60s): triggers FatalDeadlock.
+        assert_eq!(
+            evaluate_runtime_liveness(
+                3,
+                stall_start + Duration::from_secs(60),
+                &mut state,
+                config
+            ),
+            LivenessAction::FatalDeadlock { lag_ms: 60_000 }
+        );
+
+        // Watchdog records runtime stalls cleanly via non-blocking path.
+        let watchdog = Watchdog::default();
+        watchdog.record_runtime_stall_at(15_000, 1_000_000);
+        let snap = watchdog.snapshot_at(1_000_000);
+        assert_eq!(snap.counts.active_critical, 1);
+        assert_eq!(snap.active[0].kind, KIND_SERVER_STALL);
+        assert_eq!(snap.active[0].key, "runtime:tokio_watchdog");
     }
 }

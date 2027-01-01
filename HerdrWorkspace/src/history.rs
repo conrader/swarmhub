@@ -21,6 +21,30 @@ use std::{
 #[derive(Clone)]
 pub struct History(Arc<Store>);
 
+#[derive(Clone)]
+pub(crate) struct WeakHistory(std::sync::Weak<Store>);
+
+impl WeakHistory {
+    pub(crate) fn upgrade(&self) -> Option<History> {
+        self.0.upgrade().map(History)
+    }
+}
+
+/// Runs synchronous blocking work (SQLite lock acquisition or I/O) off a Tokio multi-threaded
+/// worker core when called inside one, while staying safe in `current_thread` runtimes and
+/// plain OS threads where `tokio::task::block_in_place` would panic.
+pub(crate) fn run_blocking<T>(work: impl FnOnce() -> T) -> T {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
+    if let Ok(handle) = tokio::runtime::Handle::try_current()
+        && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        && let Ok(_slot) = SLOTS.try_acquire()
+    {
+        tokio::task::block_in_place(work)
+    } else {
+        work()
+    }
+}
+
 struct Store {
     // Drop read-only connections before the read-write connection so SQLite
     // can cleanly checkpoint the WAL when the last handle to History closes.
@@ -409,9 +433,15 @@ impl History {
         })))
     }
 
+    pub(crate) fn downgrade(&self) -> WeakHistory {
+        WeakHistory(Arc::downgrade(&self.0))
+    }
+
     pub(crate) fn signature(&self) -> Result<i64, StoreError> {
-        let db = self.0.revision_reader.lock().map_err(|_| StoreError)?;
-        Ok(db.query_row("PRAGMA data_version", [], |row| row.get(0))?)
+        run_blocking(|| {
+            let db = self.0.revision_reader.lock().map_err(|_| StoreError)?;
+            Ok(db.query_row("PRAGMA data_version", [], |row| row.get(0))?)
+        })
     }
 
     pub(crate) fn helper_views(&self) -> &crate::helpers::ViewCache {
@@ -468,12 +498,16 @@ impl History {
                 if store.changed.receiver_count() == 0 {
                     continue;
                 }
-                let Ok(now) = store
-                    .revision_reader
-                    .lock()
-                    .ok()
-                    .and_then(|db| db.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0)).ok())
-                    .ok_or(())
+                let store_for_read = Arc::clone(&store);
+                let Ok(Ok(now)) = tokio::task::spawn_blocking(move || {
+                    store_for_read
+                        .revision_reader
+                        .lock()
+                        .ok()
+                        .and_then(|db| db.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0)).ok())
+                        .ok_or(())
+                })
+                .await
                 else {
                     continue;
                 };
@@ -505,7 +539,7 @@ impl History {
         // starving even independent receipt reads and the SSH health check.
         // Give the scheduler a replacement only while actually waiting. Bound
         // the extra workers even if a burst of requests arrives during a stall.
-        static WAITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+        static WAITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
         match self.0.db.try_lock() {
             Ok(db) => return Ok(db),
             Err(std::sync::TryLockError::Poisoned(_)) => return Err(StoreError),
@@ -550,12 +584,23 @@ impl History {
 
     /// Lease an independent read-only WAL connection. The pool lock only protects idle handles.
     pub(crate) fn reader(&self) -> rusqlite::Result<Reader<'_>> {
-        let cached = self.0.readers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pop();
-        Ok(Reader {
-            db: Some(match cached {
-                Some(db) => db,
-                None => open_reader(self.file())?,
+        let cached = match self.0.readers.try_lock() {
+            Ok(mut pool) => pool.pop(),
+            Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner().pop(),
+            Err(std::sync::TryLockError::WouldBlock) => run_blocking(|| {
+                self.0
+                    .readers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .pop()
             }),
+        };
+        let db = match cached {
+            Some(db) => db,
+            None => run_blocking(|| open_reader(self.file()))?,
+        };
+        Ok(Reader {
+            db: Some(db),
             pool: &self.0.readers,
         })
     }
@@ -564,11 +609,13 @@ impl History {
         &self,
         work: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> rusqlite::Result<T> {
-        let mut db = self.reader()?;
-        let tx = db.transaction()?;
-        let result = work(&tx)?;
-        tx.commit()?;
-        Ok(result)
+        run_blocking(|| {
+            let mut db = self.reader()?;
+            let tx = db.transaction()?;
+            let result = work(&tx)?;
+            tx.commit()?;
+            Ok(result)
+        })
     }
 
     pub fn start_launch(
@@ -4281,6 +4328,58 @@ mod tests {
         runtime.block_on(waiter).unwrap();
         runtime.block_on(probe).unwrap();
         assert_eq!(result.unwrap(), 0);
+    }
+
+    #[test]
+    fn revision_and_reader_pool_waits_do_not_starve_tokio_worker() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let rev_guard = history.0.revision_reader.lock().unwrap();
+        let readers_guard = history.0.readers.lock().unwrap();
+        let (enter_rev, entered_rev) = std::sync::mpsc::channel();
+        let (enter_rdr, entered_rdr) = std::sync::mpsc::channel();
+        let h1 = history.clone();
+        let rev_waiter = runtime.spawn(async move {
+            enter_rev.send(()).unwrap();
+            h1.signature().unwrap()
+        });
+        let h2 = history.clone();
+        let rdr_waiter = runtime.spawn(async move {
+            enter_rdr.send(()).unwrap();
+            drop(h2.reader().unwrap());
+        });
+        entered_rev.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered_rdr.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // While both synchronous locks are held, a fresh Tokio task must still make progress.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let probe = runtime.spawn(async move {
+            tx.send(42u32).unwrap();
+        });
+        let got = rx.recv_timeout(Duration::from_secs(5));
+        drop(rev_guard);
+        drop(readers_guard);
+        runtime.block_on(rev_waiter).unwrap();
+        runtime.block_on(rdr_waiter).unwrap();
+        runtime.block_on(probe).unwrap();
+        assert_eq!(got.unwrap(), 42);
+    }
+
+    #[test]
+    fn run_blocking_is_safe_on_current_thread_runtime_and_plain_thread() {
+        assert_eq!(run_blocking(|| 7), 7);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let got = rt.block_on(async { run_blocking(|| 9) });
+        assert_eq!(got, 9);
     }
 
     /// Merge gate: the scripts declare versions 1, 2, … up to the newest, each once, in that order. Two branches
