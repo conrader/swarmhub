@@ -23,7 +23,7 @@ Run Claude Code, Codex, Antigravity CLI (beta), or OpenCode as persistent bots o
 
 ---
 
-## At a Glance (`v0.8.283`)
+## At a Glance (`v0.8.284`)
 
 <p align="center">
   <picture>
@@ -84,11 +84,11 @@ If SwarmHub fits your workflow, [star it on GitHub](https://github.com/conrader/
 Full release timeline: [swarmhub.org/features/#recent-releases](https://swarmhub.org/features/#recent-releases) · [docs/CHANGELOG.md](docs/CHANGELOG.md)
 
 <!-- latest-release: written by scripts/release_sync.py -->
-### [SwarmHub 0.8.283](docs/releases/v0.8.283.md) *(build 315)*
-- Eliminates steady-state 2–3 s SQLite writer stalls in `observe_turns` and `todos::advance` by rewriting `NUDGE_TURN` onto a reverse-ordered `by_session` index lookup, filtering stale ended-session steers out of `observe_turns`, driving `observe_handoff_turn` and `grant_post_busy_grace_for_bot` from `bot_messages` via `CROSS JOIN`, and adding partial `POLL_INDEXES` for open bot messages and helper/person todos.
-- Speeds up todo-tick sweeps and outbox cleanup by driving recent-nudge counts from `todo_nudges_time` instead of scanning `bot_outbox`, filtering closed helper todos before joining `journal`, and switching `rules::give_up` `bot_state` prefix cleanup from `LIKE` to `GLOB`.
+### [SwarmHub 0.8.284](docs/releases/v0.8.284.md) *(build 316)*
+- Detects Claude Code's flat-rate quota-limit TUI menu (`Stop and wait for limit to reset` / `Switch to usage credits`) as a quota-exhaustion signal instead of an interactive prompt, immediately latching the Claude pool `out` (`100%`) across lagging upstream probes until reset and stopping blocked helpers cleanly with a `quota_exhausted` outcome without ever selecting usage credits.
+- Deduplicates and coalesces helper `"waiting at a prompt"` outbox notices per `(owner, launch)` across prompt flicker while preserving genuinely distinct sequential dialogs, and suppresses prompt-notice floods when the owner bot's own provider pool is already exhausted.
 
-[Everything in 0.8.283](docs/releases/v0.8.283.md)
+[Everything in 0.8.284](docs/releases/v0.8.284.md)
 <!-- /latest-release -->
 
 ### Earlier Highlights (`v0.8.258` – `v0.8.275`)
