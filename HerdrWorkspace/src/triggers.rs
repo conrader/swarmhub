@@ -1322,7 +1322,7 @@ fn write_batch(ctx: &Ctx<'_>, row: i64, codejob_digest: bool) -> rusqlite::Resul
 
 pub(crate) const WAITING_BATCHES: &str =
     "SELECT DISTINCT t.id,t.owner_bot FROM trigger_event_batches b CROSS JOIN trigger_events e ON e.id=b.event CROSS JOIN triggers t ON t.id=e.trigger_id
-             WHERE e.state='dispatched' AND b.delivered_ms IS NULL";
+             WHERE e.state='dispatched' AND b.delivered_ms IS NULL ORDER BY t.id";
 
 /// Clock step: drops waiting events past the keep limits, and starts a wake for owners whose waiting events
 /// had to wait (for the daily cap, because their trigger was paused, or because their wake could not be typed an
