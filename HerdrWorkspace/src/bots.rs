@@ -2849,24 +2849,24 @@ mod tests {
         let caller = std::panic::Location::caller();
 
         // Below 500ms warn threshold for both phases records nothing.
-        record_write_timing(&history, "bots_write_hold", caller, 400, 400);
+        record_write_timing(&history, "bots_write_hold", caller, 400, 350, 50, 400);
         assert_eq!(history.bots_cache().live_watchdog().snapshot().counts.active, 0);
 
         // Only BEGIN IMMEDIATE stalled -> records sqlite_begin_wait only.
-        record_write_timing(&history, "bots_write_hold", caller, 650, 20);
+        record_write_timing(&history, "bots_write_hold", caller, 650, 15, 5, 20);
         let snap1 = history.bots_cache().live_watchdog().snapshot();
         assert_eq!(snap1.counts.active, 1);
         assert_eq!(snap1.active[0].key, "sqlite:sqlite_begin_wait");
 
         // Only transaction body/commit stalled -> records bots_write_hold.
-        record_write_timing(&history, "bots_write_hold", caller, 15, 720);
+        record_write_timing(&history, "bots_write_hold", caller, 15, 620, 100, 720);
         let snap2 = history.bots_cache().live_watchdog().snapshot();
         assert_eq!(snap2.counts.active, 2);
         assert!(snap2.active.iter().any(|e| e.key == "sqlite:sqlite_begin_wait"));
         assert!(snap2.active.iter().any(|e| e.key == "sqlite:bots_write_hold"));
 
         // bots_attempt_hold is tracked under its own key independently.
-        record_write_timing(&history, "bots_attempt_hold", caller, 10, 850);
+        record_write_timing(&history, "bots_attempt_hold", caller, 10, 200, 650, 850);
         let snap3 = history.bots_cache().live_watchdog().snapshot();
         assert_eq!(snap3.counts.active, 3);
         assert!(snap3.active.iter().any(|e| e.key == "sqlite:bots_attempt_hold"));
