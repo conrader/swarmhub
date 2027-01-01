@@ -2993,6 +2993,17 @@ impl Turn {
     }
 }
 
+const TURN_TASKS_SQL: &str =
+    "SELECT t.id FROM journal l JOIN journal t ON t.id=l.id
+     WHERE l.launch_key=?1 AND t.kind='task' AND t.state!='not_sent' AND t.text!=''
+       AND t.id>?2 AND t.id<?3
+     UNION
+     SELECT t.id FROM journal l JOIN journal t
+       ON t.core_id=l.core_id AND t.address=l.address AND t.created_ms=l.created_ms
+     WHERE l.launch_key=?1 AND t.kind='task' AND t.state!='not_sent' AND t.text!=''
+       AND t.id>?2 AND t.id<?3
+     ORDER BY 1";
+
 /// The turn that ends with the reply `reply` of the launch `key`. `past`: the reply is an old one, and a Stop
 /// after it has no say in where its turn began.
 pub(super) fn turn(db: &Connection, key: &str, reply: i64, past: bool) -> rusqlite::Result<Turn> {
@@ -3006,12 +3017,7 @@ pub(super) fn turn(db: &Connection, key: &str, reply: i64, past: bool) -> rusqli
         |row| row.get(0),
     )?;
     let tasks: Vec<i64> = db
-        .prepare_cached(
-            "SELECT t.id FROM journal l JOIN journal t
-               ON t.id=l.id OR (t.core_id=l.core_id AND t.address=l.address AND t.created_ms=l.created_ms)
-             WHERE l.launch_key=?1 AND t.kind='task' AND t.state!='not_sent' AND t.text!=''
-               AND t.id>?2 AND t.id<?3 ORDER BY t.id",
-        )?
+        .prepare_cached(TURN_TASKS_SQL)?
         .query_map(params![key, previous, reply], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
     let mut typed = Vec::new();
@@ -9536,5 +9542,38 @@ mod tests {
             .unwrap();
         assert_eq!(state3, "deferred");
         assert!(held3, "held outcome without retry failures must preserve hold_result");
+    }
+
+    #[test]
+    fn turn_tasks_query_uses_session_and_pk_indexes_never_by_kind_scan() {
+        let (_dir, history) = testing::journal(&["Alpha"]);
+        let db = history.db().unwrap();
+        let steps = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {TURN_TASKS_SQL}"))
+            .unwrap()
+            .query_map(params!["launch-1", 0_i64, 999_999_i64], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            steps.iter().any(|s| s.contains("by_session")),
+            "turn() must resolve session tasks via by_session: {steps:?}"
+        );
+        assert!(
+            !steps.iter().any(|s| s.contains("by_kind")),
+            "turn() must never scan journal by_kind: {steps:?}"
+        );
+
+        // Verify both launch task and same-session follow-up task are returned in ascending id order.
+        db.execute_batch(
+            "INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
+                (10,'launch-1','core','a1',100,'Alpha','task','sent','first',100),
+                (11,NULL,'core','a1',100,'Alpha','task','sent','second',101),
+                (12,NULL,'core','other',200,'Alpha','task','sent','unrelated',102),
+                (13,NULL,'core','a1',100,'Alpha','reply','received','done',103);",
+        )
+        .unwrap();
+        let found = turn(&db, "launch-1", 13, false).unwrap();
+        assert_eq!(found.tasks, vec![10, 11]);
     }
 }

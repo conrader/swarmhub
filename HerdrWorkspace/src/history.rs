@@ -2726,6 +2726,8 @@ const POLL_INDEXES: &str =
          WHERE state='dispatched';
      CREATE INDEX IF NOT EXISTS journal_tasks_by_time ON journal(at_ms, id)
          WHERE kind='task' AND state!='not_sent';
+     CREATE INDEX IF NOT EXISTS journal_session_launches ON journal(core_id, address, created_ms, id)
+         WHERE launch_key IS NOT NULL;
      CREATE INDEX IF NOT EXISTS bot_todos_unsent_person ON bot_todos(id)
          WHERE status='in_progress' AND source='bot' AND external_ref IS NOT NULL;
      CREATE INDEX IF NOT EXISTS bot_todos_failed_helpers ON bot_todos(id, updated_ms)

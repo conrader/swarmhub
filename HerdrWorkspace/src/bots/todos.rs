@@ -5043,12 +5043,13 @@ fn head_without(db: &Connection, bot: &str, now: i64, skipped: &HashSet<i64>) ->
     Ok(None)
 }
 
+const USED_UP_TODOS_SQL: &str =
+    "SELECT n.todo_id FROM bot_todo_nudges n CROSS JOIN bot_outbox o ON o.id=n.outbox CROSS JOIN bot_todos t ON t.id=n.todo_id
+     WHERE n.bot=?1 AND n.nudge_count>=?2 AND n.seen_updated_ms=t.updated_ms AND o.state='typed'";
+
 /// The Todos whose wakes are used up: the bot was told about them `WAKES_PER_TODO` times and they did not change since.
 fn used_up(db: &Connection, bot: &str) -> rusqlite::Result<HashSet<i64>> {
-    db.prepare_cached(
-        "SELECT n.todo_id FROM bot_todo_nudges n JOIN bot_outbox o ON o.id=n.outbox JOIN bot_todos t ON t.id=n.todo_id
-         WHERE n.bot=?1 AND n.nudge_count>=?2 AND n.seen_updated_ms=t.updated_ms AND o.state='typed'",
-    )?
+    db.prepare_cached(USED_UP_TODOS_SQL)?
     .query_map(params![bot, WAKES_PER_TODO], |r| r.get(0))?
     .collect()
 }
@@ -5103,60 +5104,66 @@ pub(super) fn actionable(todo: &BotTodo) -> bool {
         && (todo.status == "in_progress" || (todo.status == "queued" && !todo.is_blocked()))
 }
 
+const BOT_AVAILABLE_SQL: &str =
+    "WITH helper_candidates(launch) AS (
+         SELECT m.helper_launch FROM bot_todos m INDEXED BY bot_todos_helper_launch_open
+         WHERE m.helper_launch IS NOT NULL AND m.status IN ('queued','in_progress')
+         UNION
+         SELECT h.launch FROM journal j INDEXED BY journal_tasks_by_time
+         JOIN helpers h ON h.launch=j.id
+         WHERE j.kind='task' AND j.state!='not_sent' AND j.at_ms>?4
+         UNION
+         SELECT h.launch FROM (
+             SELECT DISTINCT s.core_id, s.address, s.created_ms
+             FROM journal s INDEXED BY journal_tasks_by_time
+             WHERE s.kind='task' AND s.state!='not_sent' AND s.at_ms>?4
+         ) s
+         JOIN journal j INDEXED BY journal_session_launches
+           ON j.core_id=s.core_id AND j.address=s.address AND j.created_ms=s.created_ms
+          AND j.launch_key IS NOT NULL
+         JOIN helpers h ON h.launch=j.id
+     )
+     SELECT EXISTS(SELECT 1 FROM bots b WHERE b.id=?1 AND b.removed_ms IS NULL
+       AND NOT b.sleeping AND b.takes_initiative AND b.takes_messages
+       AND NOT EXISTS (SELECT 1 FROM bot_outbox WHERE bot=b.id AND id IS NOT ?2
+           AND state IN ('pending','typing'))
+       AND NOT EXISTS (SELECT 1 FROM person_pending WHERE bot=b.id AND state IN ('pending','delivering'))
+       AND NOT EXISTS (SELECT 1 FROM bot_cards WHERE bot=b.id AND state='open' AND posted_ms>?3)
+       AND NOT EXISTS (SELECT 1 FROM bot_goals WHERE bot=b.id AND state='running')
+       AND NOT EXISTS (SELECT 1 FROM bot_missions WHERE bot=b.id AND attempt IS NOT NULL)
+       AND NOT EXISTS (
+           SELECT 1 FROM session_active_task a JOIN journal t ON t.id=a.task_id
+           WHERE (t.agent=b.agent_name OR a.launch_key=b.noted_launch)
+             AND t.state!='not_sent' AND a.task_id IS NOT (SELECT task FROM bot_outbox WHERE id=?2)
+             AND a.launch_key=coalesce((SELECT launch_key FROM journal WHERE agent=b.agent_name
+                 AND launch_key IS NOT NULL AND state='sent' ORDER BY id DESC LIMIT 1),a.launch_key)
+             AND NOT EXISTS (SELECT 1 FROM journal r WHERE r.reply_for=a.launch_key
+                 AND r.kind='reply' AND r.detail IS NOT 'fast_desk' AND r.id>a.task_id
+                 AND (r.reply_to_id=a.task_id OR (r.reply_to_id IS NULL AND r.at_ms>=a.dispatched_ms))))
+       AND NOT EXISTS (
+           SELECT 1 FROM helper_candidates c
+           CROSS JOIN helpers h ON h.launch=c.launch
+           CROSS JOIN journal p ON p.launch_key=h.parent_key
+           CROSS JOIN journal j ON j.id=h.launch
+           WHERE p.agent=b.agent_name AND p.launch_key IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM bot_todos m WHERE m.helper_launch=h.launch
+                 AND m.status IN ('done','dismissed','failed','in_review'))
+             AND j.state!='not_sent'
+             AND (coalesce((SELECT max(s.at_ms) FROM journal s
+                     WHERE s.core_id=j.core_id AND s.address=j.address AND s.created_ms=j.created_ms
+                       AND s.kind='task' AND s.state!='not_sent'),j.at_ms)>?4
+                 OR EXISTS (SELECT 1 FROM bot_todos m WHERE m.helper_launch=h.launch
+                     AND m.status IN ('queued','in_progress')))
+             AND NOT EXISTS (SELECT 1 FROM helper_replies r WHERE r.reply_for=j.launch_key
+                 AND r.id>j.id AND r.boundary>=coalesce((SELECT max(s.id) FROM journal s
+                     WHERE s.core_id=j.core_id AND s.address=j.address AND s.created_ms=j.created_ms
+                       AND s.kind='task' AND s.state!='not_sent'),j.id))))";
+
 // The session target survives replies. Only an unanswered current dispatch
 // blocks a new turn. During warm delivery the target may already be our own.
 // A command in the background does not hold what a person asked for (`requested`).
 fn available(db: &Connection, bot: &str, own: Option<i64>, now: i64, requested: bool) -> rusqlite::Result<bool> {
-    let free: bool = db.prepare_cached(
-        "WITH helper_candidates(launch) AS (
-             SELECT m.helper_launch FROM bot_todos m
-             WHERE m.helper_launch IS NOT NULL AND m.status IN ('queued','in_progress')
-             UNION
-             SELECT h.launch FROM journal j JOIN helpers h ON h.launch=j.id
-             WHERE j.kind='task' AND j.state!='not_sent' AND j.at_ms>?4
-             UNION
-             SELECT h.launch FROM journal s
-             JOIN journal j ON j.core_id=s.core_id AND j.address=s.address AND j.created_ms=s.created_ms
-                 AND j.launch_key IS NOT NULL
-             JOIN helpers h ON h.launch=j.id
-             WHERE s.kind='task' AND s.state!='not_sent' AND s.at_ms>?4
-         )
-         SELECT EXISTS(SELECT 1 FROM bots b WHERE b.id=?1 AND b.removed_ms IS NULL
-           AND NOT b.sleeping AND b.takes_initiative AND b.takes_messages
-           AND NOT EXISTS (SELECT 1 FROM bot_outbox WHERE bot=b.id AND id IS NOT ?2
-               AND state IN ('pending','typing'))
-           AND NOT EXISTS (SELECT 1 FROM person_pending WHERE bot=b.id AND state IN ('pending','delivering'))
-           AND NOT EXISTS (SELECT 1 FROM bot_cards WHERE bot=b.id AND state='open' AND posted_ms>?3)
-           AND NOT EXISTS (SELECT 1 FROM bot_goals WHERE bot=b.id AND state='running')
-           AND NOT EXISTS (SELECT 1 FROM bot_missions WHERE bot=b.id AND attempt IS NOT NULL)
-           AND NOT EXISTS (
-               SELECT 1 FROM session_active_task a JOIN journal t ON t.id=a.task_id
-               WHERE (t.agent=b.agent_name OR a.launch_key=b.noted_launch)
-                 AND t.state!='not_sent' AND a.task_id IS NOT (SELECT task FROM bot_outbox WHERE id=?2)
-                 AND a.launch_key=coalesce((SELECT launch_key FROM journal WHERE agent=b.agent_name
-                     AND launch_key IS NOT NULL AND state='sent' ORDER BY id DESC LIMIT 1),a.launch_key)
-                 AND NOT EXISTS (SELECT 1 FROM journal r WHERE r.reply_for=a.launch_key
-                     AND r.kind='reply' AND r.detail IS NOT 'fast_desk' AND r.id>a.task_id
-                     AND (r.reply_to_id=a.task_id OR (r.reply_to_id IS NULL AND r.at_ms>=a.dispatched_ms))))
-           AND NOT EXISTS (
-               SELECT 1 FROM helper_candidates c
-               CROSS JOIN helpers h ON h.launch=c.launch
-               CROSS JOIN journal p ON p.launch_key=h.parent_key
-               CROSS JOIN journal j ON j.id=h.launch
-               WHERE p.agent=b.agent_name AND p.launch_key IS NOT NULL
-                 AND NOT EXISTS (SELECT 1 FROM bot_todos m WHERE m.helper_launch=h.launch
-                     AND m.status IN ('done','dismissed','failed','in_review'))
-                 AND j.state!='not_sent'
-                 AND (coalesce((SELECT max(s.at_ms) FROM journal s
-                         WHERE s.core_id=j.core_id AND s.address=j.address AND s.created_ms=j.created_ms
-                           AND s.kind='task' AND s.state!='not_sent'),j.at_ms)>?4
-                     OR EXISTS (SELECT 1 FROM bot_todos m WHERE m.helper_launch=h.launch
-                         AND m.status IN ('queued','in_progress')))
-                 AND NOT EXISTS (SELECT 1 FROM helper_replies r WHERE r.reply_for=j.launch_key
-                     AND r.id>j.id AND r.boundary>=coalesce((SELECT max(s.id) FROM journal s
-                         WHERE s.core_id=j.core_id AND s.address=j.address AND s.created_ms=j.created_ms
-                           AND s.kind='task' AND s.state!='not_sent'),j.id))))",
-    )?
+    let free: bool = db.prepare_cached(BOT_AVAILABLE_SQL)?
     .query_row(params![bot, own, now - CARD_HOLD_MS, now - HELPER_HOLD_MS], |r| r.get(0))?;
     Ok(free && (requested || !held_by_background(db, bot, own, now)?))
 }
@@ -8342,6 +8349,78 @@ mod tests {
             failed_steps.iter().any(|s| s.contains("bot_todos_failed_helpers")),
             "sweep_failed_helpers must use partial index bot_todos_failed_helpers: {failed_steps:?}"
         );
+
+        let avail_steps = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {BOT_AVAILABLE_SQL}"))
+            .unwrap()
+            .query_map(params!["alpha", Option::<i64>::None, 1_000_i64, 1_000_i64], |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            avail_steps.iter().any(|s| s.contains("bot_todos_helper_launch_open")),
+            "available() must drive open helper todos from bot_todos_helper_launch_open: {avail_steps:?}"
+        );
+        assert!(
+            avail_steps.iter().filter(|s| s.contains("journal_tasks_by_time")).count() >= 2,
+            "available() must drive recent helper candidates from journal_tasks_by_time: {avail_steps:?}"
+        );
+        assert!(
+            avail_steps.iter().any(|s| s.contains("journal_session_launches")),
+            "available() must resolve recent session launches via journal_session_launches: {avail_steps:?}"
+        );
+        assert!(
+            !avail_steps.iter().any(|s| s.contains("by_kind")),
+            "available() must never fall back to scanning journal by_kind: {avail_steps:?}"
+        );
+
+        let used_up_steps = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {USED_UP_TODOS_SQL}"))
+            .unwrap()
+            .query_map(params!["alpha", WAKES_PER_TODO], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            used_up_steps
+                .first()
+                .is_some_and(|s| s.contains("todo_nudges_bot")),
+            "used_up() must drive from todo_nudges_bot: {used_up_steps:?}"
+        );
+    }
+
+    #[test]
+    fn available_holds_bot_for_followup_task_sent_to_older_helper_session() {
+        const NOW: i64 = 1_800_000_000_000;
+        let (_dir, history) = setup();
+        let db = history.db().unwrap();
+        let old = NOW - 3 * HELPER_HOLD_MS;
+        // Helper launched 3 days ago and answered back then, then received a follow-up task 1 minute ago
+        // in the same session (no open helper todo). Must still hold the parent bot until answered.
+        db.execute_batch(&format!(
+            "INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
+                (1,'parent','c','p1',1,'alpha-1','task','sent','work',1),
+                (2,'helper-k','c','h1',2,'helper','task','sent','initial',{old});
+             INSERT INTO helpers(launch,parent_key,name,difficulty,template,model)
+                VALUES(2,'parent','H','easy','code','small');
+             INSERT INTO journal(id,reply_for,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
+                (3,'helper-k','c','h1',2,'helper','reply','received','first answer',{old});
+             INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
+                (4,'c','h1',2,'helper','task','sent','followup', {});",
+            NOW - 60_000
+        ))
+        .unwrap();
+        assert!(!available(&db, "alpha", None, NOW, false).unwrap());
+        // Once the follow-up is answered, the bot is available again.
+        db.execute(
+            "INSERT INTO journal(id,reply_for,core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES(5,'helper-k','c','h1',2,'helper','reply','received','followup answer',?1)",
+            [NOW - 1_000],
+        )
+        .unwrap();
+        assert!(available(&db, "alpha", None, NOW, false).unwrap());
     }
 
     #[test]
