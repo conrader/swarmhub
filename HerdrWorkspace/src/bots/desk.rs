@@ -16414,7 +16414,7 @@ Done — finished background check-in.\n\
         let killed = Arc::new(Mutex::new(Vec::new()));
         let sends = Arc::new(Mutex::new(Vec::new()));
         let socket = scratch.path().join("quota-tui.sock");
-        let server = spawn_mock_error_core(socket.clone(), terminals.clone(), killed.clone(), sends);
+        let server = spawn_mock_error_core(socket.clone(), terminals.clone(), killed.clone(), sends.clone());
         let w = test_workspace(&history, socket);
 
         let mut seen = Seen::default();
@@ -16430,8 +16430,11 @@ Done — finished background check-in.\n\
 
         // 2. Helper terminal was stopped cleanly; ZERO keypresses (never picked usage credits!).
         assert!(killed.lock().unwrap().iter().any(|addr| addr == "t11kr"), "helper must be stopped: {:?}", killed.lock().unwrap());
-        assert!(terminals.lock().unwrap()[1]["test_keys"].is_null(), "must never press keys on quota menu");
-        assert!(terminals.lock().unwrap()[0]["test_keys"].is_null(), "must never press keys on bot quota menu");
+        assert!(sends.lock().unwrap().is_empty(), "must never send keys/messages on quota menu: {:?}", sends.lock().unwrap());
+        assert!(
+            terminals.lock().unwrap().iter().all(|t| t["test_keys"].is_null()),
+            "must never press keys on quota menu"
+        );
 
         // 3. Helper got a clear quota_exhausted salvage reply and route finish reason.
         let finish: Option<String> = db
