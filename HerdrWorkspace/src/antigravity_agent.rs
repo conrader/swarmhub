@@ -2520,6 +2520,39 @@ impl Dispatch {
     }
 }
 
+fn pending_truncated_user_input(log: &Transcript, after_step: i64) -> bool {
+    let Some(step) = input_step(log, i64::MAX) else {
+        return false;
+    };
+    step["source"] == "USER_EXPLICIT"
+        && step["status"] == "DONE"
+        && step["step_index"].as_i64().is_some_and(|n| n > after_step)
+        && step["truncated_fields"]
+            .as_array()
+            .is_some_and(|fields| fields.iter().any(|f| f == "content"))
+}
+
+fn file_ends_with_newline(path: &Path) -> bool {
+    let Ok(mut file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return false;
+    }
+    if file.seek(SeekFrom::End(-1)).is_err() {
+        return false;
+    }
+    let mut byte = [0u8; 1];
+    file.read_exact(&mut byte).is_ok() && byte[0] == b'\n'
+}
+
 /// Lightweight, DB-free transcript acceptance probe owned by the `agy_acp` sole writer
 /// (`dispatch::structured::serve`). Proves that `agy acp --stdio` has received and durably
 /// committed this exact `session/prompt` turn as a complete `USER_INPUT` record
@@ -2534,6 +2567,8 @@ pub(crate) struct AcpAcceptProbe {
     dispatched_ms: i64,
     hash: String,
     last_len: u64,
+    awaiting_full: bool,
+    last_full_len: u64,
 }
 
 impl AcpAcceptProbe {
@@ -2565,6 +2600,8 @@ impl AcpAcceptProbe {
             dispatched_ms: history::now(),
             hash: format!("{:x}", Sha256::digest(prompt)),
             last_len,
+            awaiting_full: false,
+            last_full_len: 0,
         })
     }
 
@@ -2579,11 +2616,24 @@ impl AcpAcceptProbe {
             return false;
         }
         let len = meta.len();
-        if len == 0 || len == self.last_len {
+        if len == 0 {
+            return false;
+        }
+        let full_path = path.with_file_name("transcript_full.jsonl");
+        let full_len = if self.awaiting_full {
+            fs::symlink_metadata(&full_path)
+                .ok()
+                .filter(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+                .map_or(0, |m| m.len())
+        } else {
+            0
+        };
+        if len == self.last_len && (!self.awaiting_full || full_len == self.last_full_len) {
             return false;
         }
         let Some(log) = Transcript::read(&path, START_LIMIT).ok().flatten() else {
             self.last_len = len;
+            self.awaiting_full = false;
             return false;
         };
         if !log.bytes.ends_with(b"\n") {
@@ -2591,6 +2641,18 @@ impl AcpAcceptProbe {
         }
         let Some(input) = turn_input(&log, i64::MAX, &path) else {
             self.last_len = len;
+            if pending_truncated_user_input(&log, self.after_step) {
+                let current_full_len = fs::symlink_metadata(&full_path)
+                    .ok()
+                    .filter(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+                    .map_or(0, |m| m.len());
+                self.awaiting_full = true;
+                if current_full_len == 0 || file_ends_with_newline(&full_path) {
+                    self.last_full_len = current_full_len;
+                }
+            } else {
+                self.awaiting_full = false;
+            }
             return false;
         };
         let now = history::now();
@@ -2602,6 +2664,7 @@ impl AcpAcceptProbe {
             && input.index > self.after_step;
         if !matched {
             self.last_len = len;
+            self.awaiting_full = false;
         }
         matched
     }
@@ -10631,6 +10694,70 @@ How's the CLI experience so far? Help us improve:\n\
             .unwrap()
             .write_all(format!("{valid_line}\n").as_bytes())
             .unwrap();
+        assert!(probe.observed());
+    }
+
+    #[test]
+    fn acp_accept_probe_retries_truncated_user_input_when_full_transcript_arrives_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let session_id = "cccccccc-dddd-eeee-ffff-000000000001";
+        let logs_dir = home
+            .join(".gemini/antigravity-cli/brain")
+            .join(session_id)
+            .join(LOGS);
+        fs::create_dir_all(&logs_dir).unwrap();
+        let transcript = logs_dir.join("transcript.jsonl");
+        let full_transcript = logs_dir.join("transcript_full.jsonl");
+
+        let prompt = format!("long warm prompt {}", "x".repeat(5000));
+        let mut probe = AcpAcceptProbe::begin(home.clone(), session_id, &prompt).unwrap();
+
+        let now_ts = chrono::DateTime::from_timestamp_millis(history::now())
+            .unwrap()
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let truncated_line = json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": now_ts,
+            "content": format!("<USER_REQUEST>\n{}...", &prompt[..200]),
+            "truncated_fields": ["content"],
+        });
+        fs::write(&transcript, format!("{truncated_line}\n")).unwrap();
+        let compact_len = fs::symlink_metadata(&transcript).unwrap().len();
+
+        // 1. Compact transcript flushed before transcript_full.jsonl exists: must not wedge.
+        assert!(!probe.observed());
+        assert_eq!(probe.last_len, compact_len);
+        assert!(probe.awaiting_full);
+        assert_eq!(probe.last_full_len, 0);
+
+        // 2. Partial (mid-JSON) write to transcript_full.jsonl: must return false and stay retryable.
+        let full_line = json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": now_ts,
+            "content": format!("<USER_REQUEST>\n{prompt}\n</USER_REQUEST>"),
+        });
+        let full_text = format!("{full_line}\n");
+        let partial_split = full_text.len() / 2;
+        fs::write(&full_transcript, &full_text[..partial_split]).unwrap();
+        assert!(!probe.observed());
+        assert!(probe.awaiting_full);
+
+        // 3. Completing transcript_full.jsonl without changing transcript.jsonl's length must match immediately.
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&full_transcript)
+            .unwrap()
+            .write_all(&full_text.as_bytes()[partial_split..])
+            .unwrap();
+        assert_eq!(fs::symlink_metadata(&transcript).unwrap().len(), compact_len);
         assert!(probe.observed());
     }
 
