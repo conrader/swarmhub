@@ -8395,7 +8395,7 @@ mod tests {
         );
 
         let wait_steps = db
-            .prepare(&format!("EXPLAIN QUERY PLAN {}", super::todo_waits::BRING_BACK_ENDED_SQL))
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", crate::bots::todo_waits::BRING_BACK_ENDED_SQL))
             .unwrap()
             .query_map([1_000_i64], |row| row.get::<_, String>(3))
             .unwrap()
@@ -8404,6 +8404,20 @@ mod tests {
         assert!(
             wait_steps.first().is_some_and(|s| s.contains("SCAN w")),
             "todo_waits::bring_back must drive from bot_todo_waits instead of scanning bot_todos: {wait_steps:?}"
+        );
+
+        let text_q_steps = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", crate::bots::text_question::PERSON_WROTE_SQL))
+            .unwrap()
+            .query_map(params!["alpha-1", 0_i64], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            text_q_steps
+                .iter()
+                .any(|s| s.contains("COVERING INDEX journal_agent_launches")),
+            "text_question::person_wrote must resolve launches from covering index journal_agent_launches: {text_q_steps:?}"
         );
 
         let used_up_steps = db
