@@ -5304,6 +5304,39 @@ struct PromptNoteLaunch {
     outbox_id: i64,
     at_ms: i64,
     flag: String,
+    #[serde(default)]
+    fingerprint: String,
+}
+
+/// Normalizes a `"waiting at a prompt"` notice so identical flickered prompts with a new dialog ID
+/// (`helper choose 42` vs `helper choose 43`) share one fingerprint while distinct dialogs do not.
+fn prompt_notice_fingerprint(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let next = ["helper choose ", "helper approve ", "helper deny "]
+            .into_iter()
+            .filter_map(|needle| rest.find(needle).map(|pos| (pos, needle.len())))
+            .min_by_key(|&(pos, _)| pos);
+        match next {
+            Some((pos, len)) => {
+                out.push_str(&rest[..pos + len]);
+                let after = &rest[pos + len..];
+                let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+                if digits > 0 {
+                    out.push('#');
+                    rest = &after[digits..];
+                } else {
+                    rest = after;
+                }
+            }
+            None => {
+                out.push_str(rest);
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// Whether `bot`'s active configured provider/pool is currently exhausted or held waiting for quota.
@@ -5434,6 +5467,7 @@ pub(super) fn tell_helper_owner(ctx: &super::Ctx<'_>, launch: &str, flag: &str, 
             return Ok(());
         }
         let launch_key = format!("{PROMPT_NOTE_LAUNCH_PREFIX}{}:{launch}", owner.id);
+        let fingerprint = prompt_notice_fingerprint(text);
         if let Some(prev) = ctx
             .db
             .query_row("SELECT value FROM bot_state WHERE key=?1", [&launch_key], |r| r.get::<_, String>(0))
@@ -5462,15 +5496,32 @@ pub(super) fn tell_helper_owner(ctx: &super::Ctx<'_>, launch: &str, flag: &str, 
                         "INSERT OR REPLACE INTO bot_state(key,value) VALUES(?1,?2)",
                         params![format!("{PROMPT_NOTE_PREFIX}{flag}"), prev.outbox_id],
                     )?;
-                    let updated = PromptNoteLaunch { flag: flag.to_owned(), ..prev };
+                    let updated = PromptNoteLaunch {
+                        flag: flag.to_owned(),
+                        fingerprint,
+                        ..prev
+                    };
                     ctx.db.execute(
                         "INSERT OR REPLACE INTO bot_state(key,value) VALUES(?1,?2)",
                         params![launch_key, serde_json::to_string(&updated).unwrap_or_default()],
                     )?;
                     return Ok(());
                 }
-                Some("dropped" | "failed" | "typed")
+                Some("failed")
                     if ctx.now.saturating_sub(prev.at_ms) < PROMPT_NOTICE_DEDUPE_MS =>
+                {
+                    let answered_since: bool = ctx.db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM dialogs WHERE launch=?1 AND state='answered' AND decided_ms>?2)",
+                        params![launch, prev.at_ms],
+                        |r| r.get(0),
+                    )?;
+                    if !answered_since {
+                        return Ok(());
+                    }
+                }
+                Some("dropped" | "typed")
+                    if ctx.now.saturating_sub(prev.at_ms) < PROMPT_NOTICE_DEDUPE_MS
+                        && prev.fingerprint == fingerprint =>
                 {
                     let answered_since: bool = ctx.db.query_row(
                         "SELECT EXISTS(SELECT 1 FROM dialogs WHERE launch=?1 AND state='answered' AND decided_ms>?2)",
@@ -5485,7 +5536,12 @@ pub(super) fn tell_helper_owner(ctx: &super::Ctx<'_>, launch: &str, flag: &str, 
             }
         }
         let id = note_bot(ctx, &owner, flag, text)?;
-        let rec = PromptNoteLaunch { outbox_id: id, at_ms: ctx.now, flag: flag.to_owned() };
+        let rec = PromptNoteLaunch {
+            outbox_id: id,
+            at_ms: ctx.now,
+            flag: flag.to_owned(),
+            fingerprint,
+        };
         ctx.db.execute(
             "INSERT OR REPLACE INTO bot_state(key,value) VALUES(?1,?2)",
             params![launch_key, serde_json::to_string(&rec).unwrap_or_default()],
@@ -16285,10 +16341,12 @@ Done — finished background check-in.\n\
             let db = history.db().unwrap();
             db.execute("UPDATE bots SET main=(id=?1)", [&main.id]).unwrap();
             db.execute(
-                "UPDATE bots SET template='swarmhub-claude', model='opus', fallback=0 WHERE id=?1",
+                "UPDATE bots SET template='swarmhub-claude', model='opus' WHERE id=?1",
                 [&backlot.id],
             )
             .unwrap();
+            db.execute("INSERT OR IGNORE INTO bot_fallback_off(bot) VALUES(?1)", [&backlot.id])
+                .unwrap();
             // Seed lagging 97% Claude weekly probe (matching live RSI #348).
             db.execute(
                 "INSERT INTO codex_quota(core_id,account_id,reading) VALUES('core','Claude:7699d417',?1)",
@@ -16441,9 +16499,19 @@ Done — finished background check-in.\n\
         // Part A: Deduplicate / coalesce per (bot, launch) on Healthy bot.
         super::super::write(&history, |ctx| {
             let ctx = super::super::Ctx { now: now_ms, ..*ctx };
-            tell_helper_owner(&ctx, h_healthy, &format!("blocked:{h_healthy}:1-d1"), "waiting at a prompt (dialog 1)")?;
+            tell_helper_owner(
+                &ctx,
+                h_healthy,
+                &format!("blocked:{h_healthy}:1-d1"),
+                "waiting at a prompt — run helper choose 1 OPTION",
+            )?;
             // Second dialog id while first is still pending -> coalesces in place, no second outbox row!
-            tell_helper_owner(&ctx, h_healthy, &format!("blocked:{h_healthy}:1-d2"), "waiting at a prompt (dialog 2)")?;
+            tell_helper_owner(
+                &ctx,
+                h_healthy,
+                &format!("blocked:{h_healthy}:1-d2"),
+                "waiting at a prompt — run helper choose 2 OPTION",
+            )?;
             Ok(())
         })
         .unwrap();
@@ -16457,15 +16525,20 @@ Done — finished background check-in.\n\
                 .collect::<Result<_, _>>()
                 .unwrap();
             assert_eq!(rows.len(), 1, "must coalesce pending prompt notices: {rows:?}");
-            assert_eq!(rows[0], ("pending".into(), "waiting at a prompt (dialog 2)".into()));
+            assert_eq!(rows[0], ("pending".into(), "waiting at a prompt — run helper choose 2 OPTION".into()));
         }
 
-        // Simulate flicker: prompt drops with "The prompt closed by itself." and reappears 30s later -> deduplicated!
+        // Simulate flicker: prompt drops with "The prompt closed by itself." and same prompt reappears 30s later -> deduplicated!
         super::super::write(&history, |ctx| {
             let ctx = super::super::Ctx { now: now_ms + 10_000, ..*ctx };
             take_back(&ctx, &format!("blocked:{h_healthy}:1-d2"), "The prompt closed by itself.")?;
             let ctx2 = super::super::Ctx { now: now_ms + 30_000, ..ctx };
-            tell_helper_owner(&ctx2, h_healthy, &format!("blocked:{h_healthy}:1-d3"), "waiting at a prompt (dialog 3)")?;
+            tell_helper_owner(
+                &ctx2,
+                h_healthy,
+                &format!("blocked:{h_healthy}:1-d3"),
+                "waiting at a prompt — run helper choose 3 OPTION",
+            )?;
             Ok(())
         })
         .unwrap();
@@ -16473,6 +16546,24 @@ Done — finished background check-in.\n\
             let db = history.db().unwrap();
             let total: i64 = db.query_row("SELECT COUNT(*) FROM bot_outbox WHERE bot=?1", [&healthy.id], |r| r.get(0)).unwrap();
             assert_eq!(total, 1, "flickered prompt must not re-queue within dedupe cooldown");
+        }
+
+        // A genuinely different sequential dialog after the first closed MUST still be delivered.
+        super::super::write(&history, |ctx| {
+            let ctx = super::super::Ctx { now: now_ms + 35_000, ..*ctx };
+            tell_helper_owner(
+                &ctx,
+                h_healthy,
+                &format!("blocked:{h_healthy}:1-d4"),
+                "waiting at a different prompt (Postgres vs SQLite) — run helper choose 4 OPTION",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        {
+            let db = history.db().unwrap();
+            let total: i64 = db.query_row("SELECT COUNT(*) FROM bot_outbox WHERE bot=?1", [&healthy.id], |r| r.get(0)).unwrap();
+            assert_eq!(total, 2, "distinct sequential dialog must still be delivered");
         }
 
         // Part B: Suppress queueing waiting-at-a-prompt notice when owner bot's provider (Claude) is exhausted!
