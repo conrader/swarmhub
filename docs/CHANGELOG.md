@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.289 (2027-01-02)
+
+- Automatically rotates template- or backend-mismatched bot sessions that are `blocked` specifically on a provider quota-limit TUI menu (e.g. Claude Code `/rate-limit-options`), and allows `bot_session_renew` to renew them cleanly — clearing stale `session_active_task` rows, preserving open work/todos, and kicking the desk so the newly configured provider starts immediately while still protecting terminals blocked on normal tool/approval prompts.
+- Extends Claude quota-limit TUI detection (`continue with extra usage`, `hit your weekly limit`) with targeted regression tests covering quota-blocked rotation, permission-dialog protection, and non-mismatched loop avoidance.
+
 ## 0.8.288 (2027-01-02)
 
 - Fixes `AcpAcceptProbe::observed()` caching `transcript.jsonl`'s byte length when a large Antigravity `USER_INPUT` (>4 KB) is written with `truncated_fields: ["content"]` before `transcript_full.jsonl` flushes, eliminating 3–7 s false LLM-TTFB fallbacks in `agy_acp` prompt acceptance (`claim_to_accept_ms`).
