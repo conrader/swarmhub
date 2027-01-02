@@ -3620,11 +3620,13 @@ fn left_backend(db: &rusqlite::Connection, bot: &Bot, agent: &Terminal) -> bool 
     })
 }
 
-/// Ends the session of a `left_backend` bot with a hand-over note, once it is strictly idle and the bot's settings can
-/// start the next one. Returns `true` if it was ended.
+/// Ends the session of a `left_backend` bot with a hand-over note, once it is strictly idle (or
+/// blocked specifically on a provider quota/rate-limit prompt) and the bot's settings can start the
+/// next one. Returns `true` if it was ended.
 async fn leave_backend_when_idle(w: &Workspace, core_id: &str, bot: &Bot, agent: &Terminal) -> bool {
     if agent.status.as_ref().is_some_and(|status| {
-        matches!(status.state.as_str(), "working" | "running" | "blocked" | "error")
+        matches!(status.state.as_str(), "working" | "running" | "error")
+            || (status.state == "blocked" && status.kind.as_deref() == Some("auth"))
     }) {
         return false;
     }
@@ -3645,6 +3647,11 @@ async fn leave_backend_when_idle(w: &Workspace, core_id: &str, bot: &Bot, agent:
     if !due(bot, agent) {
         return false;
     }
+    if agent.status.as_ref().is_some_and(|status| status.state == "blocked")
+        && !is_quota_blocked_terminal(w, agent).await
+    {
+        return false;
+    }
     let _turn = crate::task_turn(w, &agent.address, agent.created_ms).await;
     let Ok((bot, live)) = still_idle(w, core_id, &bot.id, agent).await else {
         return false;
@@ -3654,7 +3661,8 @@ async fn leave_backend_when_idle(w: &Workspace, core_id: &str, bot: &Bot, agent:
 
 /// Retires `agent` if its template or its backend differs from `bot`'s effective configured one, the
 /// replacement template is usable in Core, and `agent` is strictly idle (no active turn,
-/// helpers, approvals, or pending deliveries). Returns `true` if the terminal was ended.
+/// helpers, approvals, or pending deliveries) OR blocked specifically on a provider quota/rate-limit
+/// TUI prompt. Returns `true` if the terminal was ended.
 async fn rotate_idle_if_template_mismatched(
     w: &Workspace,
     core_id: &str,
@@ -3676,7 +3684,8 @@ async fn rotate_idle_if_template_mismatched(
         return false;
     };
     if agent.status.as_ref().is_some_and(|status| {
-        matches!(status.state.as_str(), "working" | "running" | "blocked" | "error")
+        matches!(status.state.as_str(), "working" | "running" | "error")
+            || (status.state == "blocked" && status.kind.as_deref() == Some("auth"))
     }) {
         return false;
     }
@@ -3699,6 +3708,11 @@ async fn rotate_idle_if_template_mismatched(
     }) {
         return false;
     }
+    if agent.status.as_ref().is_some_and(|status| status.state == "blocked")
+        && !is_quota_blocked_terminal(w, agent).await
+    {
+        return false;
+    }
     let _turn = crate::task_turn(w, &agent.address, agent.created_ms).await;
     let still_mismatched = |bot: &Bot, live: &Terminal| {
         w.history
@@ -3711,7 +3725,26 @@ async fn rotate_idle_if_template_mismatched(
     let Ok((bot, live)) = still_idle(w, core_id, &bot.id, agent).await else {
         return false;
     };
-    still_mismatched(&bot, &live) && end_replaced(w, &bot, &live).await.is_ok()
+    still_mismatched(&bot, &live) && end_with_handoff(w, core_id, &bot, &live).await.is_ok()
+}
+
+/// Whether `live` is a non-holder PTY terminal in `status.state == "blocked"` whose open screen is
+/// positively identified as a provider quota/rate-limit TUI prompt (e.g. Claude Code's
+/// `/rate-limit-options` menu), and NEVER an auth prompt, approval dialog, or unreadable screen.
+async fn is_quota_blocked_terminal(w: &Workspace, live: &Terminal) -> bool {
+    let blocked_non_auth = live.status.as_ref().is_some_and(|status| {
+        status.state == "blocked" && status.kind.as_deref() != Some("auth")
+    });
+    if !blocked_non_auth || live.is_holder() {
+        return false;
+    }
+    if !matches!(crate::dispatch::structured::route(&w.history, live, None), Ok(None)) {
+        return false;
+    }
+    matches!(
+        w.core.probe_blocked_window(live).await,
+        Ok(Some(crate::core::BlockedWindow::ClaudeQuotaLimit))
+    )
 }
 
 const SESSION_BUSY: &str = "it or one of its helpers works, or a message or a decision waits. Try again when it is idle.";
@@ -3757,14 +3790,16 @@ async fn still_idle(
         })
         .ok_or(SESSION_CHANGED)?;
     let key = live.launch_key().ok_or(SESSION_CHANGED)?;
-    if live.status.as_ref().is_some_and(|status| {
-        matches!(status.state.as_str(), "working" | "running" | "blocked" | "error")
-    }) || !crate::rollover_idle(w, live).await
+    let quota_blocked = is_quota_blocked_terminal(w, live).await;
+    if (!quota_blocked
+        && (live.status.as_ref().is_some_and(|status| {
+            matches!(status.state.as_str(), "working" | "running" | "blocked" | "error")
+        }) || !crate::rollover_idle(w, live).await))
         || crate::check_rollover(w, core_id, &agents, live, key).is_err()
     {
         return Err(SESSION_BUSY);
     }
-    if !no_dialog(w, live).await {
+    if !quota_blocked && !no_dialog(w, live).await {
         return Err(SESSION_DIALOG);
     }
     let bot = w
@@ -3812,6 +3847,10 @@ async fn end_with_handoff(w: &Workspace, core_id: &str, bot: &Bot, live: &Termin
 fn session_replaced(w: &Workspace, bot: &Bot, ended: &Terminal) {
     if let Some(key) = ended.launch_key() {
         w.drafts.clear_steps(key);
+        if let Ok(db) = w.history.db() {
+            let _ = db.execute("DELETE FROM session_active_task WHERE launch_key = ?1", [key]);
+        }
+        end_hold(&w.history, key, true);
     }
     replaced_session(w, bot);
     kick();
@@ -3870,6 +3909,12 @@ async fn retired_gemini(w: &Workspace, core_id: &str, agents: &[Terminal]) {
     let idle = |agent: &Terminal| {
         agent.status.as_ref().is_none_or(|status| !matches!(status.state.as_str(), "working" | "running" | "blocked"))
     };
+    let idle_or_quota_candidate = |agent: &Terminal| {
+        agent.status.as_ref().is_none_or(|status| {
+            !matches!(status.state.as_str(), "working" | "running")
+                && (status.state != "blocked" || status.kind.as_deref() != Some("auth"))
+        })
+    };
     let mut ending_retired = Vec::new();
     let mut mismatched = Vec::new();
     let mut fresh = Vec::new();
@@ -3889,7 +3934,7 @@ async fn retired_gemini(w: &Workspace, core_id: &str, agents: &[Terminal]) {
                     fresh.push(bot.id.clone());
                 }
                 if !retired
-                    && idle(agent)
+                    && idle_or_quota_candidate(agent)
                     && (effective_template_mismatch(&db, &bot, agent).is_some() || left_backend(&db, &bot, agent))
                 {
                     mismatched.push((agent, bot));
@@ -4263,6 +4308,12 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     // a task typed now would be rejected by Core or lost with that agent.
     if agent.status.as_ref().is_some_and(|status| status.state == "error") {
         return Outcome::Later;
+    }
+    if agent.status.as_ref().is_some_and(|status| status.state == "blocked")
+        && !w.approvals.waits_on(launch).unwrap_or(true)
+        && rotate_idle_if_template_mismatched(w, &core_id, &bot, &agent).await
+    {
+        return Outcome::Rotated;
     }
     if agent.status.as_ref().is_some_and(|status| status.state == "blocked")
         || w.approvals.waits_on(launch).unwrap_or(true)
@@ -16511,6 +16562,380 @@ Done — finished background check-in.\n\
         let blocked_flags: i64 = db.query_row("SELECT COUNT(*) FROM bot_flags WHERE kind='blocked'", [], |r| r.get(0)).unwrap();
         let open_dialogs: i64 = db.query_row("SELECT COUNT(*) FROM dialogs WHERE state='open'", [], |r| r.get(0)).unwrap();
         assert_eq!((outbox_count, blocked_flags, open_dialogs), (0, 0, 0));
+
+        server.abort();
+    }
+
+    fn spawn_mock_quota_rotation_core(
+        socket: std::path::PathBuf,
+        terminals: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        killed: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> tokio::task::JoinHandle<()> {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::UnixListener,
+        };
+        let listener = UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let terminals = terminals.clone();
+                let killed = killed.clone();
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let id = req["id"].clone();
+                        let method = req["method"].as_str().unwrap_or("");
+                        let result = match method {
+                            "hello" => serde_json::json!({
+                                "generation": 1,
+                                "version": "test",
+                                "core": {"id": "core"},
+                                "methods": [
+                                    "templates.list", "terminal.get", "terminal.list",
+                                    "terminal.read", "terminal.kill"
+                                ]
+                            }),
+                            "templates.list" => serde_json::json!({"templates": [
+                                {"name": "swarmhub-claude", "description": "test"},
+                                {"name": "swarmhub-antigravity", "description": "test"}
+                            ]}),
+                            "terminal.list" => serde_json::json!({"terminals": terminals.lock().unwrap().clone()}),
+                            "terminal.get" => {
+                                let addr = req["params"]["terminal"].as_str().unwrap_or("");
+                                terminals
+                                    .lock()
+                                    .unwrap()
+                                    .iter()
+                                    .find(|t| t["address"].as_str() == Some(addr))
+                                    .cloned()
+                                    .unwrap_or_else(|| serde_json::json!({"address": addr, "state": "ended"}))
+                            }
+                            "terminal.read" => {
+                                let addr = req["params"]["terminal"].as_str().unwrap_or("");
+                                let text = terminals
+                                    .lock()
+                                    .unwrap()
+                                    .iter()
+                                    .find(|t| t["address"].as_str() == Some(addr))
+                                    .and_then(|t| t["test_screen"].as_str())
+                                    .unwrap_or("")
+                                    .to_owned();
+                                serde_json::json!({"text": text, "complete": true})
+                            }
+                            "terminal.kill" => {
+                                let addr = req["params"]["terminal"].as_str().unwrap_or("").to_owned();
+                                killed.lock().unwrap().push(addr.clone());
+                                let mut list = terminals.lock().unwrap();
+                                let mut ended = list
+                                    .iter()
+                                    .find(|t| t["address"].as_str() == Some(&addr))
+                                    .cloned()
+                                    .unwrap_or_else(|| serde_json::json!({"address": addr, "created_ms": 42}));
+                                ended["state"] = serde_json::json!("ended");
+                                list.retain(|t| t["address"].as_str() != Some(&addr));
+                                ended
+                            }
+                            _ => serde_json::json!({}),
+                        };
+                        let resp = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result});
+                        writer
+                            .write_all(format!("{resp}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                });
+            }
+        })
+    }
+
+    const QUOTA_RATE_LIMIT_SCREEN: &str = "\
+You've hit your weekly limit · resets Jan 3 at 10pm\n\
+/rate-limit-options\n\
+────────────────────────────────────────\n\
+  What do you want to do?\n\
+\n\
+  ❯ 1. Stop and wait for limit to reset\n\
+    2. Wait here, then continue automatically at Jan 3 at 10pm\n\
+    3. Switch to usage credits\n\
+\n\
+  enter to confirm · esc to cancel\n";
+
+    const PERMISSION_DIALOG_SCREEN: &str = "\
+● Running tool.\n\
+────────────────────────────────────────\n\
+ Bash command\n\
+\n\
+   rm -rf /tmp/old-cache\n\
+   Remove cache folder\n\
+\n\
+ Do you want to proceed?\n\
+ ❯ 1. Yes\n\
+   2. No\n\
+\n\
+ Esc to cancel · Tab to amend\n";
+
+    #[tokio::test]
+    async fn quota_blocked_template_mismatch_rotates_clears_active_task_saves_handoff_and_kicks() {
+        use std::sync::{Arc, Mutex, atomic::Ordering};
+
+        let (scratch, history) = testing::journal(&["Chief", "Oskar"]);
+        let chief = testing::bot(&history, "Chief");
+        let oskar = testing::bot(&history, "Oskar");
+        let chief_key = testing::session(&history, "Chief", "t-chief");
+        let oskar_key = testing::session(&history, "Oskar", "t9v3");
+        {
+            let db = history.db().unwrap();
+            db.execute("UPDATE bots SET main=(id=?1)", [&chief.id]).unwrap();
+            // Switch Oskar from swarmhub-claude to swarmhub-antigravity while t9v3 is wedged.
+            db.execute(
+                "UPDATE bots SET template='swarmhub-antigravity', model='gemini-4-neon-high' WHERE id=?1",
+                [&oskar.id],
+            )
+            .unwrap();
+            // Seed a prior reply (for handoff), a pinned session_active_task, open bot_work, and open bot_todos.
+            db.execute(
+                "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms,reply_for)
+                 VALUES('core','t9v3',42,?1,'reply','received','Checked backlog #9105 before weekly limit.',1000,?2)",
+                params![oskar.agent_name, oskar_key],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms)
+                 VALUES('core','t9v3',42,?1,'task','sent','Investigate #9105',1500)",
+                params![oskar.agent_name],
+            )
+            .unwrap();
+            let active_task_id = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO session_active_task(launch_key,task_id,is_user,dispatched_ms)
+                 VALUES(?1,?2,0,1500)",
+                params![oskar_key, active_task_id],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO bot_work(started_by,owner,origin,chain,state,started_ms)
+                 VALUES(?1,?2,'bot','[]','open',1500)",
+                params![chief.id, oskar.id],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO bot_todos(bot,title,status,source,created_ms,updated_ms,sort_order)
+                 VALUES(?1,'Follow up on #9105','in_progress','bot',1500,1500,1)",
+                params![oskar.id],
+            )
+            .unwrap();
+        }
+
+        let terminals = Arc::new(Mutex::new(vec![serde_json::json!({
+            "address": "t9v3",
+            "created_ms": 42,
+            "name": oskar.agent_name,
+            "state": "live",
+            "template": "swarmhub-claude",
+            "status": {"state": "blocked", "app": "claude", "msg": ""},
+            "turn": 1,
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": oskar_key},
+            "test_screen": QUOTA_RATE_LIMIT_SCREEN,
+        })]));
+        let killed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let socket = scratch.path().join("quota-mismatch-rot.sock");
+        let server = spawn_mock_quota_rotation_core(socket.clone(), terminals.clone(), killed.clone());
+        let w = test_workspace(&history, socket);
+
+        let kicks_before = KICK_COUNT.load(Ordering::SeqCst);
+        let agents = w.agents().await.unwrap();
+        retired_gemini(&w, "core", &agents).await;
+
+        // 1. Wedged Claude terminal was killed and replaced.
+        assert_eq!(*killed.lock().unwrap(), vec!["t9v3".to_owned()]);
+        assert!(terminals.lock().unwrap().is_empty());
+        // 2. kick() ran so the new template starts immediately.
+        assert!(
+            KICK_COUNT.load(Ordering::SeqCst) > kicks_before,
+            "expected desk kick() after rotating quota-blocked mismatched terminal"
+        );
+        // 3. Stale session_active_task for the old launch_key is cleared; handoff saved; open work & todos preserved.
+        {
+            let db = history.db().unwrap();
+            let active_rows: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM session_active_task WHERE launch_key=?1",
+                    [&oskar_key],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(active_rows, 0, "stale session_active_task must be cleared");
+
+            let handoff: Option<String> = db
+                .query_row(
+                    "SELECT handoff FROM bot_context_rotations WHERE bot=?1 ORDER BY launch DESC LIMIT 1",
+                    [&oskar.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(
+                handoff.as_deref().is_some_and(|h| h.contains("Checked backlog #9105")),
+                "handoff note must be saved: {handoff:?}"
+            );
+
+            let open_work: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM bot_work WHERE owner=?1 AND state='open'",
+                    [&oskar.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let open_todos: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM bot_todos WHERE bot=?1 AND status='in_progress'",
+                    [&oskar.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!((open_work, open_todos), (1, 1), "open bot_work and bot_todos must be preserved");
+        }
+
+        // 4. Explicit bot_session_renew also succeeds on a quota-blocked terminal.
+        let oskar_key_2 = testing::session(&history, "Oskar", "t9v4");
+        terminals.lock().unwrap().push(serde_json::json!({
+            "address": "t9v4",
+            "created_ms": 42,
+            "name": oskar.agent_name,
+            "state": "live",
+            "template": "swarmhub-claude",
+            "status": {"state": "blocked", "app": "claude", "msg": ""},
+            "turn": 1,
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": oskar_key_2},
+            "test_screen": QUOTA_RATE_LIMIT_SCREEN,
+        }));
+        let renewed = answer(&w, Ok("core".into()), &chief_key, Ask::SessionRenew { bot: "Oskar".into() })
+            .await
+            .expect("bot_session_renew must succeed on a quota-blocked terminal");
+        assert!(renewed.contains("was ended"), "{renewed}");
+        assert_eq!(*killed.lock().unwrap(), vec!["t9v3".to_owned(), "t9v4".to_owned()]);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn permission_blocked_template_mismatch_is_not_rotated() {
+        use std::sync::{Arc, Mutex};
+
+        let (scratch, history) = testing::journal(&["Chief", "Oskar"]);
+        let chief = testing::bot(&history, "Chief");
+        let oskar = testing::bot(&history, "Oskar");
+        let chief_key = testing::session(&history, "Chief", "t-chief");
+        let oskar_key = testing::session(&history, "Oskar", "t9v3");
+        {
+            let db = history.db().unwrap();
+            db.execute("UPDATE bots SET main=(id=?1)", [&chief.id]).unwrap();
+            db.execute(
+                "UPDATE bots SET template='swarmhub-antigravity', model='gemini-4-neon-high' WHERE id=?1",
+                [&oskar.id],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms)
+                 VALUES('core','t9v3',42,?1,'task','sent','Clean cache',1500)",
+                params![oskar.agent_name],
+            )
+            .unwrap();
+            let active_task_id = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO session_active_task(launch_key,task_id,is_user,dispatched_ms)
+                 VALUES(?1,?2,0,1500)",
+                params![oskar_key, active_task_id],
+            )
+            .unwrap();
+        }
+        let oskar = testing::bot(&history, "Oskar");
+
+        let terminals = Arc::new(Mutex::new(vec![serde_json::json!({
+            "address": "t9v3",
+            "created_ms": 42,
+            "name": oskar.agent_name,
+            "state": "live",
+            "template": "swarmhub-claude",
+            "status": {"state": "blocked", "app": "claude", "msg": ""},
+            "turn": 1,
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": oskar_key},
+            "test_screen": PERMISSION_DIALOG_SCREEN,
+        })]));
+        let killed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let socket = scratch.path().join("perm-mismatch-no-rot.sock");
+        let server = spawn_mock_quota_rotation_core(socket.clone(), terminals.clone(), killed.clone());
+        let w = test_workspace(&history, socket);
+
+        let agents = w.agents().await.unwrap();
+        retired_gemini(&w, "core", &agents).await;
+        assert!(
+            !rotate_idle_if_template_mismatched(&w, "core", &oskar, &agents[0]).await,
+            "regular permission/tool-approval dialog must never be auto-rotated"
+        );
+        let renew_err = answer(&w, Ok("core".into()), &chief_key, Ask::SessionRenew { bot: "Oskar".into() })
+            .await
+            .expect_err("bot_session_renew must refuse a regular permission dialog");
+        assert!(renew_err.contains(SESSION_BUSY), "{renew_err}");
+
+        assert!(killed.lock().unwrap().is_empty(), "terminal must NOT be killed");
+        assert_eq!(terminals.lock().unwrap().len(), 1);
+        let db = history.db().unwrap();
+        let active_rows: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM session_active_task WHERE launch_key=?1",
+                [&oskar_key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(active_rows, 1, "session_active_task must remain untouched");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn quota_blocked_matching_template_is_not_rotated_in_loop() {
+        use std::sync::{Arc, Mutex};
+
+        let (scratch, history) = testing::journal(&["Oskar"]);
+        let oskar = testing::bot(&history, "Oskar");
+        let oskar_key = testing::session(&history, "Oskar", "t9v3");
+        {
+            let db = history.db().unwrap();
+            db.execute(
+                "UPDATE bots SET template='swarmhub-claude', model='opus' WHERE id=?1",
+                [&oskar.id],
+            )
+            .unwrap();
+        }
+        let oskar = testing::bot(&history, "Oskar");
+
+        let terminals = Arc::new(Mutex::new(vec![serde_json::json!({
+            "address": "t9v3",
+            "created_ms": 42,
+            "name": oskar.agent_name,
+            "state": "live",
+            "template": "swarmhub-claude",
+            "status": {"state": "blocked", "app": "claude", "msg": ""},
+            "turn": 1,
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": oskar_key},
+            "test_screen": QUOTA_RATE_LIMIT_SCREEN,
+        })]));
+        let killed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let socket = scratch.path().join("quota-matching-no-loop.sock");
+        let server = spawn_mock_quota_rotation_core(socket.clone(), terminals.clone(), killed.clone());
+        let w = test_workspace(&history, socket);
+
+        let agents = w.agents().await.unwrap();
+        retired_gemini(&w, "core", &agents).await;
+        retired_gemini(&w, "core", &agents).await;
+        assert!(
+            !rotate_idle_if_template_mismatched(&w, "core", &oskar, &agents[0]).await,
+            "matching template blocked on quota must not be killed in a loop"
+        );
+        assert!(killed.lock().unwrap().is_empty(), "terminal must NOT be killed");
+        assert_eq!(terminals.lock().unwrap().len(), 1);
 
         server.abort();
     }

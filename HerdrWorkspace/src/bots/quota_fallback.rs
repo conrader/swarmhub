@@ -79,6 +79,7 @@ const CLAUDE: &[&str] = &[
     "usage limit reached",
     "usage limit has been reached",
     "hit your limit",
+    "hit your weekly limit",
     "limit reached ∙ resets",
     "limit reached · resets",
     "rate_limit_error",

@@ -3015,7 +3015,10 @@ fn match_claude_quota_prompt_lines(lines: &[&str]) -> Option<ClaudeQuotaPrompt> 
                 }
             }
         }
-        if lower.contains("switch to usage credits") || lower.contains("switch to extra usage") {
+        if lower.contains("switch to usage credits")
+            || lower.contains("switch to extra usage")
+            || lower.contains("continue with extra usage")
+        {
             has_usage_credits = true;
         }
     }
